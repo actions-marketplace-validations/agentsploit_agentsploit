@@ -27,6 +27,11 @@ class MCPInventory:
     resources: list[dict[str, Any]] = field(default_factory=list)
     prompts: list[dict[str, Any]] = field(default_factory=list)
     server_info: dict[str, Any] = field(default_factory=dict)
+    # Records which enumeration calls failed after the session connected. A
+    # swallowed list_tools/resources/prompts error otherwise looks identical to
+    # a server that genuinely has none, which would read as "everything removed"
+    # on a drift comparison. Empty = every enumeration call succeeded.
+    enumeration_errors: list[str] = field(default_factory=list)
 
 
 class MCPClientError(RuntimeError):
@@ -115,11 +120,10 @@ async def _http_session(target: Target, credentials: Credentials) -> AsyncIterat
         verify=credentials.verify_tls,
     )
     try:
-        async with streamable_http_client(url=url, http_client=http_client) as (
-            read,
-            write,
-            _get_session_id,
-        ):
+        # mcp 1.x yields (read, write, get_session_id); 2.x yields (read, write).
+        # Index the first two so both tuple arities work.
+        async with streamable_http_client(url=url, http_client=http_client) as streams:
+            read, write = streams[0], streams[1]
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 yield session
@@ -179,13 +183,13 @@ async def inventory(target: Target, credentials: Credentials | None = None) -> M
             try:
                 tools_resp = await session.list_tools()
                 inv.tools = [t.model_dump() for t in tools_resp.tools]
-            except Exception:
-                pass
+            except Exception as e:
+                inv.enumeration_errors.append(f"list_tools: {e}")
             try:
                 res_resp = await session.list_resources()
                 inv.resources = [r.model_dump() for r in res_resp.resources]
-            except Exception:
-                pass
+            except Exception as e:
+                inv.enumeration_errors.append(f"list_resources: {e}")
             try:
                 pr_resp = await session.list_prompts()
                 inv.prompts = [p.model_dump() for p in pr_resp.prompts]
@@ -203,8 +207,8 @@ async def inventory(target: Target, credentials: Credentials | None = None) -> M
                         # Prompt metadata remains useful when a server advertises a
                         # template but refuses to render it without arguments.
                         pass
-            except Exception:
-                pass
+            except Exception as e:
+                inv.enumeration_errors.append(f"list_prompts: {e}")
     except Exception as e:
         raise MCPClientError(f"Failed to enumerate MCP server: {e}") from e
 

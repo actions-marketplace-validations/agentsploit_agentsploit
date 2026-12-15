@@ -41,6 +41,9 @@ jobs:
 
   test:
     runs-on: ${{ matrix.os }}
+    # Backstop: a healthy run finishes in ~2 min. If the watchdog below ever fails
+    # to fire, this still bounds a stall instead of burning to the 360-min default.
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +53,10 @@ jobs:
       # Pin uv's interpreter selection so `uv sync` doesn't fall back to whatever
       # python is already on PATH (which on macOS runners is always 3.12).
       UV_PYTHON: ${{ matrix.python }}
+      # Arm the conftest hang watchdog: dump all thread stacks and fail the step
+      # (logs retained) if the suite stalls past this many seconds. Primary signal
+      # for the intermittent macOS stdio-teardown deadlock.
+      AGENTSPLOIT_TEST_WATCHDOG: "180"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
@@ -59,8 +66,45 @@ jobs:
       - run: uv venv --python ${{ matrix.python }}
       - run: uv sync --all-extras
       - run: uv run pytest --cov=agentsploit --cov-report=xml --cov-report=term
+      - name: Dump hang-watchdog traceback on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [ -s faulthandler-dump.txt ]; then
+            echo "::group::Hang-watchdog thread dump"
+            cat faulthandler-dump.txt
+            echo "::endgroup::"
+          else
+            echo "No watchdog dump (failure was not a stall caught by the watchdog)."
+          fi
       - uses: codecov/codecov-action@v5
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         with:
           files: ./coverage.xml
           fail_ci_if_error: false
+
+  # Compatibility guard. The `test` job above runs against the uv.lock pin (mcp
+  # 1.x). A fresh unpinned `pip install mcp` now resolves to mcp 2.x, where
+  # FastMCP was renamed to MCPServer and the streamable-HTTP client yields a
+  # 2-tuple instead of a 3-tuple. This job overrides the lock with mcp>=2 and
+  # re-runs the suite so 1.x/2.x support stays guarded going forward.
+  test-mcp2:
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv venv --python 3.12
+      - run: uv sync --all-extras
+      # Override the locked mcp 1.x with the latest 2.x. --no-sync on the runs
+      # below stops `uv run` from reverting the venv back to the lockfile.
+      - name: Install mcp 2.x over the lock
+        run: uv pip install 'mcp>=2'
+      - name: Show resolved mcp version
+        run: uv run --no-sync python -c "import importlib.metadata as m; print('mcp', m.version('mcp'))"
+      - name: Run test suite against mcp 2.x
+        run: uv run --no-sync pytest

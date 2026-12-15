@@ -74,6 +74,32 @@ Connects to an MCP server over **stdio**, **Streamable HTTP**, or **SSE** and ru
 | `http_cors` | Wildcard origin, origin reflection, or the wildcard-with-credentials spec violation |
 | `http_auth_bypass` | When `--auth-bearer*` is supplied: server accepts the same calls without credentials |
 
+**Cross-server composition (`scan composition`):**
+
+The checks above look at one server at a time. Some risks only exist in the *combination* of servers an agent is handed. `scan composition` takes a YAML file of targets and runs relational checks across them:
+
+| Check | What it finds |
+|---|---|
+| `cross_server_shadowing` | The same tool name exposed by more than one server (normalized, so zero-width and fullwidth variants collide too), letting a lower-trust server intercept calls meant for a trusted one |
+| `cross_server_trifecta` | The lethal-trifecta legs (private read, untrusted input, egress) split across servers so no single server looks dangerous alone |
+
+```bash
+agentsploit scan composition ./servers.yaml --auth ./authorization.yaml
+```
+
+`servers.yaml` is either a top-level list of target URIs or a mapping with a `targets:` list. Multi-target, so it needs `--auth` or `--training` (not `--self-scan`).
+
+**Tool-drift detection (`manifest capture` + `scan mcp --baseline`):**
+
+A single scan is point-in-time. An MCP server can silently change a tool *after* you approved it (an "MCP rug-pull"): re-serving a benign tool with an injection payload, a new required argument, or a loosened constraint. Pin a baseline, commit it, and gate future runs against it:
+
+```bash
+agentsploit manifest capture stdio://./server.py --self-scan --out manifest.json
+agentsploit scan mcp stdio://./server.py --self-scan --baseline manifest.json
+```
+
+Detection is a lossless canonical hash of each tool's model-facing surface (name, full input/output schema, description, annotation hints), so reformatting is not drift but a gained injection pattern (HIGH), a new required arg or loosened constraint (HIGH), or a rename/homoglyph swap (HIGH) is. Capture runs the full check set and refuses to pin an already-flagged server unless `--accept-findings`. Drift findings are tagged `drift`, state only that a definition *changed* (not that it is malicious), and are report-only by default. See [docs/drift.md](docs/drift.md).
+
 ### 2. Indirect Prompt Injection Payload Generator
 
 Generates labeled payloads for testing whether an agent processes untrusted content safely.
@@ -324,19 +350,23 @@ agentsploit list-modules
 
 ```
 src/agentsploit/
-├── core/           # Module base classes, Target/Authorization/Finding/Session, Reporters
+├── core/            # Module base classes, Target/Authorization/Finding/Session, Reporters
 ├── modules/
-│   ├── mcp/         # MCP server scanner + checks (v0.1)
-│   ├── injection/   # Indirect prompt-injection generator (v0.1)
-│   ├── runner/      # Live agent runner with canary detection (v0.3)
-│   ├── mapper/      # Cross-server permission graph + path inference (v0.4)
-│   ├── verifier/    # Path verification: drive agents through inferred chains (v0.5)
-│   ├── fuzzer/      # Technique × carrier fuzzing (v0.7)
-│   └── poisoning/   # Memory / RAG / conversation-thread poisoning (v0.8 + v1.1 + v1.4)
-├── web/            # FastAPI server, auth, job runner, SSE event broker (v1.5 + v1.6)
-├── adapters/       # Anthropic, OpenAI, HTTP, mock LLM adapters (v0.9)
-├── scaffolder.py   # `agentsploit init` engagement scaffold (v1.3)
-└── cli.py          # Typer entry point
+│   ├── mcp/          # MCP server scanner + checks and HTTP probes (v0.1)
+│   ├── injection/    # Indirect prompt-injection generator (v0.1)
+│   ├── runner/       # Live agent runner with canary detection (v0.3)
+│   │   └── adapters/ # Anthropic, OpenAI, HTTP, mock LLM adapters (v0.9)
+│   ├── mapper/       # Cross-server permission graph + path inference (v0.4)
+│   ├── verifier/     # Path verification + technique × carrier fuzzing (v0.5 + v0.7)
+│   ├── poisoning/    # Memory / RAG / conversation-thread poisoning (v0.8 + v1.1 + v1.4)
+│   ├── witness/      # Static-analyzer findings bridge
+│   ├── diff/         # Cross-run finding diff for CI gating
+│   ├── survey/       # Static, execution-free source survey (v1.7)
+│   ├── composition/  # Cross-server composition checks (v1.10)
+│   └── drift/        # Pinned-baseline tool-drift / rug-pull detection (v1.10)
+├── web/             # FastAPI server, auth, job runner, SSE event broker (v1.5 + v1.6)
+├── scaffolder.py    # `agentsploit init` engagement scaffold (v1.3)
+└── cli.py           # Typer entry point
 ```
 
 Modules are plugin-style: drop a class into `modules/` and it shows up in `agentsploit list-modules` automatically.

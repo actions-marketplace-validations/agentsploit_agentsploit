@@ -7,6 +7,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The GitHub Action now **self-pins** its install to the release its tag points
+  at (read from the Action's own checked-out `version.py`) instead of floating to
+  the latest PyPI release, so a ref like `@v1` is reproducible. Override with the
+  `version` input, or set `install-spec: agentsploit` for always-latest.
+
+## [1.10.1] - 2026-12-14
+
+### Fixed
+
+- **`scan mcp` / `scan composition` exit code is now severity-based**, matching the
+  documented contract (`docs/cli-reference.md`): exit `1` only when a CRITICAL/HIGH
+  finding (or an operational error) is present, else `0`. Previously the always-present
+  INFO `mcp/inventory` sentinel tripped a presence-based gate, so exit `0` was
+  unreachable for any reachable server and a clean scan was indistinguishable from a
+  flagged one. CI pipelines gating on the exit code can now actually pass. (The GitHub
+  Action gates via SARIF `fail-on` and is unaffected.)
+- **`manifest capture` now also runs the applicable HTTP transport probes** before
+  pinning a baseline, not just the static checks. An HTTP server that `scan mcp` would
+  flag HIGH/CRITICAL via a transport probe (auth bypass, credentialed CORS, ...) is now
+  correctly refused by the dirty-baseline gate instead of being pinned anyway.
+- **`manifest capture --out` creates missing parent directories** instead of crashing
+  with `FileNotFoundError` after completing the (expensive) enumeration and scan.
+- **`scan composition` reports a clean error for a malformed target URI** instead of an
+  uncaught `ValueError` traceback out of `Target.parse`.
+- **Tool-drift projection tolerates a malformed (non-object) `annotations` field** on a
+  live tool, and the drift comparison is now isolated so a malformed or adversarial
+  surface is reported as a visible `drift-error` finding rather than aborting the scan.
+
+### Changed
+
+- Corrected the README architecture tree (the `modules/fuzzer/` and top-level
+  `adapters/` entries did not exist; added the `composition`, `drift`, `survey`,
+  `witness`, and `diff` modules).
+
+## [1.10.0] - 2026-12-14
+
+### Added
+
+- **`scan composition` command**: scans several MCP servers together for risks that
+  only exist in the combination an agent is handed, which the single-server scan
+  cannot see. Reads a YAML file of targets (a top-level list of URIs or a mapping
+  with a `targets:` list) and runs two cross-server checks:
+  - **`cross_server_shadowing`**: the same tool name exposed by more than one server
+    (matched on the normalized name, so zero-width and fullwidth variants collide
+    too), which lets a lower-trust server intercept calls meant for a trusted one.
+    HIGH for high-value names, MEDIUM otherwise (CWE-706).
+  - **`cross_server_trifecta`**: the lethal-trifecta legs (private read, untrusted
+    input, egress) split across servers so no single server looks dangerous on its
+    own. Fires only when at least two servers contribute, since a single server with
+    all three is already covered by the `lethal_trifecta` check.
+
+  Requires `--auth <file>` or `--training` (multi-target, so `--self-scan` is not
+  supported yet). Declared-surface heuristics only; nothing is executed.
+
+- **Tool-drift ("rug-pull") detection**: `agentsploit manifest capture <target>` pins a
+  canonical hash of each tool's model-facing surface (name, full input/output schema,
+  description, and the five annotation hints normalized to spec defaults) to a committable
+  baseline manifest. `agentsploit scan mcp <target> --baseline <manifest>` then runs the
+  normal checks AND diffs the live surface against the baseline, flagging silent changes:
+  a description that gained injection patterns (HIGH, CWE-1427), a new required argument or
+  a loosened constraint at any schema depth (HIGH, CWE-20), a rename (HIGH, CWE-706) or a
+  confusable/homoglyph name collision (HIGH, CWE-1007), a silent
+  description rewrite or capability/annotation-hint change (MEDIUM), and tool-added
+  (MEDIUM, CWE-494) / tool-removed / new-optional-arg (LOW/INFO). Hashing is lossless and
+  deterministic across runs, Python versions, and OSes. `capture` first runs the full check
+  set and **refuses to pin an already-flagged server** unless `--accept-findings` (time of
+  capture is not time of trust), and a partial/failed enumeration is refused rather than read
+  as mass removal. Drift findings are tagged `drift`, state that a definition *changed* (never
+  that it is malicious), and are report-only by default. Adds `CWE-494`. Not part of the
+  single-inventory F1 benchmark (two-snapshot comparison).
+
+### Changed
+
+- **GitHub Action defaults to report-only** (`fail-on: none`): the scan runs, writes SARIF,
+  and surfaces findings as a workflow annotation, but does not fail the build until a team
+  opts into gating with `fail-on: error` (or `warning`/`any`). New scanners earn trust
+  gradually; observe first, enforce once tuned.
+
+### Fixed
+
+- **mcp SDK 2.x compatibility**: the scanner client and the bundled server fixtures now
+  run on both mcp 1.x and 2.x. The client indexes the streamable-HTTP transport streams
+  instead of unpacking a fixed arity (2.x yields `(read, write)`, 1.x adds a trailing
+  `get_session_id`), and the fixtures import `FastMCP` with a fallback to its 2.x
+  `MCPServer` rename. A fresh, unpinned install that resolved mcp 2.x previously failed at
+  runtime; a `test-mcp2` CI job now runs the suite against mcp 2.x to keep both majors green.
+
+### Internal
+
+- **Lockfile refreshed** to match `pyproject.toml`: `agentsploit` 1.4.0 → 1.9.0, added
+  `fastapi`, `pytest-timeout`, and `opentelemetry-api`, and `starlette` 1.0.0 → 1.10.0. No
+  runtime or dependency-surface change for installed users; `uv sync --locked` is now drift-free.
+- **CI hangs fail fast**: pytest-timeout uses the `thread` method on every platform, so a hung
+  test trips the 120s ceiling and dumps the offending test's stack instead of burning to the
+  macOS runner's job cancel (~15 min) with no named culprit. It was already the method on Windows.
+
 ## [1.9.0] - 2026-12-14
 
 Deeper MCP detection: two new checks, CWE identifiers and SARIF conformance on the
