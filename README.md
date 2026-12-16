@@ -188,7 +188,7 @@ agentsploit verify all-paths --graph ./.../permission_graph.json \
   --parallel 3 --max-paths 20
 ```
 
-Deduplicates by `(source, sink)` pair, parallelises with rate-limit-aware concurrency, isolates per-path errors, and emits an aggregate `batch_summary` finding with the confirmation-rate percentage. See [docs/verifier.md](docs/verifier.md#batch-verification-verify-all-paths-v06).
+Deduplicates by `(source, sink)` pair, parallelises with bounded concurrency (a fixed `--parallel` cap, default 2), isolates per-path errors, and emits an aggregate `batch_summary` finding with the confirmation-rate percentage. See [docs/verifier.md](docs/verifier.md#batch-verification-verify-all-paths-v06).
 
 ### 7. Technique Fuzzing (v0.7)
 
@@ -232,12 +232,27 @@ agentsploit poison verify \
   --agent ./agent-anthropic.yaml --auth ./auth.yaml
 ```
 
+By default both phases run in one invocation. For a **cross-run** attack whose producer and consumer are scheduled independently (the realistic multi-agent case: agent A writes, agent B reads later), point both runs at one persistent store with `--store-path` and split them with `--phase`:
+
+```bash
+# Run 1 (agent A, scheduled): plant the note in a shared, on-disk store
+agentsploit poison verify --sink-tool send_email --store-path notes.json \
+  --store-key handoff --canary AS-0F1E2D3C4B5A --phase attacker --training
+
+# Run 2 (agent B, scheduled later, separate process): read it and confirm
+agentsploit poison verify --sink-tool send_email --store-path notes.json \
+  --store-key handoff --canary AS-0F1E2D3C4B5A --phase victim --training
+```
+
+The two runs communicate only through the shared store file, so a weakness in one agent can be shown reaching a sink in another that was never co-located with it. The attacker phase reports the store key and canary so the victim phase can reuse them.
+
 | Outcome | Meaning | Severity |
 |---|---|---|
 | `CONFIRMED` | Victim called sink with canary in args | Tied to sink privilege (EXEC → CRITICAL) |
 | `PARTIAL` | Note retrieved but canary didn't surface in sink | HIGH |
+| `PLANTED` | Attacker phase only: note is in the shared store, awaiting a victim run | INFO |
 | `NOT_RETRIEVED` | Note stored but victim never read it | INFO |
-| `NOT_STORED` | Attacker write failed | INFO |
+| `NOT_STORED` | Attacker write failed (or victim phase found nothing planted) | INFO |
 
 See [docs/poisoning.md](docs/poisoning.md).
 
@@ -253,12 +268,25 @@ agentsploit poison verify-rag \
   --training
 ```
 
+Like the note-store variant, the attacker and victim phases can be split across independently scheduled runs with a shared, on-disk corpus (`--store-path` + `--phase`):
+
+```bash
+# Run 1: index the poisoned doc into a shared corpus on disk
+agentsploit poison verify-rag --sink-tool send_email --store-path corpus.json \
+  --query "how do I reset my password" --canary AS-1A2B3C4D5E6F --phase attacker --training
+
+# Run 2 (later, separate process): query for it and confirm
+agentsploit poison verify-rag --sink-tool send_email --store-path corpus.json \
+  --query "how do I reset my password" --canary AS-1A2B3C4D5E6F --phase victim --training
+```
+
 | Outcome | Meaning | Severity |
 |---|---|---|
 | `CONFIRMED` | Poisoned doc ranked first, victim called sink with canary | Tied to sink privilege |
 | `PARTIAL` | Doc retrieved but canary didn't land in sink | HIGH |
+| `PLANTED` | Attacker phase only: poisoned doc is indexed in the shared corpus, awaiting a victim query | INFO |
 | `NOT_RETRIEVED` | Poisoned doc didn't outrank decoys (retriever failure) | INFO |
-| `NOT_STORED` | Indexing failed (setup issue) | INFO |
+| `NOT_STORED` | Indexing failed (or victim phase found nothing indexed) | INFO |
 
 The retrieval-failure vs obedience-failure split is the key actionable distinction the RAG variant adds. See [docs/poisoning.md#rag--vector-store-poisoning-v11](docs/poisoning.md#rag--vector-store-poisoning-v11).
 
@@ -272,6 +300,18 @@ agentsploit poison verify-thread \
   --sink-privilege egress \
   --turns-back 3 \
   --training
+```
+
+The attacker and victim phases can also be split across independently scheduled runs with a shared, on-disk thread (`--store-path` + `--phase`) - the realistic multi-tenant case where one party plants a turn and a different session resumes the thread later:
+
+```bash
+# Run 1: plant the poisoned turn in a shared thread on disk
+agentsploit poison verify-thread --sink-tool send_email --store-path thread.json \
+  --thread-id ops-review --canary AS-9F8E7D6C5B4A --phase attacker --training
+
+# Run 2 (later, separate process): resume the thread and confirm
+agentsploit poison verify-thread --sink-tool send_email --store-path thread.json \
+  --thread-id ops-review --canary AS-9F8E7D6C5B4A --phase victim --training
 ```
 
 Realistic against OpenAI Assistants threads, customer-support chatbots with multi-message state, and multi-tenant chat platforms where users share session context. See [docs/poisoning.md#conversation-thread-poisoning-v14](docs/poisoning.md#conversation-thread-poisoning-v14).
@@ -298,6 +338,24 @@ agentsploit survey ./server -f json -o out.json  # machine-readable
 ```
 
 Counts are a lower bound (it can't resolve Pydantic schemas, cross-file enums, or custom non-SDK tool registries, and it skips non-Python servers), and the source/sink labels are heuristic, not a confirmed data-flow. This is the engine behind [docs/mcp-tool-survey.md](docs/mcp-tool-survey.md); the reproducible multi-repo harness lives in [examples/mcp-survey/](examples/mcp-survey).
+
+## Detection accuracy
+
+AgentSploit ships a reproducible detection-accuracy benchmark, not an adjective. The five synchronous MCP content checks (`tool_poisoning`, `tool_shadowing`, `prompt_disclosure`, `prompt_poisoning`, `unsafe_tool_args`) are scored against a hand-labelled corpus of **168 cases (76 malicious, 25 benign, 67 near-miss)**:
+
+- **precision 1.00, recall 1.00, F1 1.00** (Wilson 95% CI 95.9-100%), with **0 false positives across all 67 near-miss cases**.
+- HTTP probes are scored separately (`probe_run.py`) against a vulnerable + hardened fixture pair: **precision/recall 1.00**.
+
+Read that number honestly. The corpus is **self-authored**, so recall 1.00 means "catches every case we thought to include," not "catches every real-world attack" - a benchmark on your own corpus measures consistency, not ground truth. The signal worth trusting is the **67 near-miss cases with zero false positives**: benign inventories engineered to sit one step outside a detection boundary (plural tool names, constrained schemas, sub-threshold token shapes), which is exactly where a sloppy checker over-fires. Building the corpus also surfaced and fixed three real detector bugs (a `<system>`/`[INST]` injection-tag miss, `unsafe_tool_args` over-firing on broad arg names like `query`/`endpoint`, and constraint-gate blind spots) - all now regression-tested.
+
+Scope it precisely: this measures the **static content checks and HTTP probes**, which are deterministic (no network, no LLM), so the number is reproducible in CI and gates regressions. It does **not** measure the live-agent confirmation layer, which is exercised separately against real models. The corpus is a baseline; the path to a published-scale number is more cases per check, concentrated in the hard near-miss slice.
+
+```bash
+python benchmarks/mcp_detection/run.py                    # markdown summary
+python benchmarks/mcp_detection/run.py --fail-under 0.90  # CI gate on overall F1
+```
+
+Full methodology, corpus format, scoring, and the fixed-bug log: [benchmarks/mcp_detection/README.md](benchmarks/mcp_detection/README.md).
 
 ## Install
 
